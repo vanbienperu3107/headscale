@@ -70,6 +70,9 @@ var (
 	errEmptyInitialDERPMap = errors.New(
 		"initial DERPMap is empty, Headscale requires at least one entry",
 	)
+	errEmptyDERPMapUpdate = errors.New(
+		"DERPMap update has no regions, keeping the previous DERPMap",
+	)
 )
 
 var (
@@ -375,6 +378,14 @@ func (h *Headscale) scheduledTasks(ctx context.Context) {
 				if h.cfg.DERP.ServerEnabled && h.cfg.DERP.AutomaticallyAddEmbeddedDerpRegion {
 					region, _ := h.DERPServer.GenerateRegion()
 					derpMap.Regions[region.RegionID] = &region
+				}
+
+				// Never replace a working DERPMap with an empty one: nodes
+				// without direct UDP would lose every relay and become
+				// unreachable. Keep the last good map and try again on the
+				// next tick (Permanent: no point backing off on bad data).
+				if len(derpMap.Regions) == 0 {
+					return nil, backoff.Permanent(errEmptyDERPMapUpdate)
 				}
 
 				return derpMap, nil

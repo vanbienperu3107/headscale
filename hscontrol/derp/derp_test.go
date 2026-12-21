@@ -1,6 +1,10 @@
 package derp
 
 import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -348,5 +352,50 @@ func TestShuffleDERPMapWithoutBaseDomain(t *testing.T) {
 
 	if diff := cmp.Diff(originalNodes, shuffledNodes); diff != "" {
 		t.Errorf("Shuffle changed node set (-original +shuffled):\n%s", diff)
+	}
+}
+
+// A DERP map backend that loses its database answers with an error body.
+// Decoding that body yields a map with zero regions; served to clients it
+// strips every relay from the tailnet (incident 2026-12-21). The fetch must
+// fail instead so the caller keeps its last good map.
+func TestLoadDERPMapFromURLRejectsNon200(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"database unavailable"}`))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dm, err := loadDERPMapFromURL(*u)
+	if !errors.Is(err, ErrDERPMapHTTPStatus) {
+		t.Fatalf("want ErrDERPMapHTTPStatus, got map=%v err=%v", dm, err)
+	}
+}
+
+// The happy path must keep working: a 200 answer is decoded as before.
+func TestLoadDERPMapFromURLDecodes200(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"Regions":{"1001":{"RegionID":1001,"RegionCode":"x",` +
+			`"Nodes":[{"Name":"n","RegionID":1001,"HostName":"derp.example.com"}]}}}`))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dm, err := loadDERPMapFromURL(*u)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(dm.Regions) != 1 || dm.Regions[1001] == nil {
+		t.Fatalf("unexpected map: %+v", dm.Regions)
 	}
 }
