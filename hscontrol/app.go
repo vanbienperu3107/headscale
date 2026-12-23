@@ -70,6 +70,9 @@ var (
 	errEmptyInitialDERPMap = errors.New(
 		"initial DERPMap is empty, Headscale requires at least one entry",
 	)
+	errEmptyDERPMapUpdate = errors.New(
+		"DERPMap update has no regions, keeping the previous DERPMap",
+	)
 )
 
 var (
@@ -293,19 +296,65 @@ func (h *Headscale) redirect(w http.ResponseWriter, req *http.Request) {
 	http.Redirect(w, req, target, http.StatusFound) //nolint:gosec // G710: target prefixed by trusted ServerURL
 }
 
+// derpMapUpdates periodically refreshes the DERPMap from the configured
+// sources until ctx is done.
+func (h *Headscale) derpMapUpdates(ctx context.Context) {
+	ticker := time.NewTicker(h.cfg.DERP.UpdateFrequency)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			log.Info().Msg("fetching DERPMap updates")
+
+			derpMap, err := backoff.Retry(ctx, func() (*tailcfg.DERPMap, error) { //nolint:contextcheck
+				derpMap, err := derp.GetDERPMap(h.cfg.DERP)
+				if err != nil {
+					return nil, err
+				}
+
+				if h.cfg.DERP.ServerEnabled && h.cfg.DERP.AutomaticallyAddEmbeddedDerpRegion {
+					region, _ := h.DERPServer.GenerateRegion()
+					derpMap.Regions[region.RegionID] = &region
+				}
+
+				// Never replace a working DERPMap with an empty one: nodes
+				// without direct UDP would lose every relay and become
+				// unreachable. Keep the last good map and try again on the
+				// next tick (Permanent: no point backing off on bad data).
+				if len(derpMap.Regions) == 0 {
+					return nil, backoff.Permanent(errEmptyDERPMapUpdate)
+				}
+
+				return derpMap, nil
+			}, backoff.WithBackOff(backoff.NewExponentialBackOff()),
+				// Give up before the next tick instead of retrying for the
+				// default 15 minutes; the next tick tries again.
+				backoff.WithMaxElapsedTime(h.cfg.DERP.UpdateFrequency))
+			if err != nil {
+				log.Error().Err(err).Msg("failed to build new DERPMap, retrying later")
+				continue
+			}
+
+			h.state.SetDERPMap(derpMap)
+
+			h.Change(change.DERPMap())
+		}
+	}
+}
+
 func (h *Headscale) scheduledTasks(ctx context.Context) {
 	expireTicker := time.NewTicker(updateInterval)
 	defer expireTicker.Stop()
 
 	lastExpiryCheck := time.Unix(0, 0)
 
-	derpTickerChan := make(<-chan time.Time)
-
+	// DERPMap refresh runs in its own goroutine: a slow or unreachable map
+	// URL must not stall node expiry, HA probes or the other tasks below.
 	if h.cfg.DERP.AutoUpdate && h.cfg.DERP.UpdateFrequency != 0 {
-		derpTicker := time.NewTicker(h.cfg.DERP.UpdateFrequency)
-		defer derpTicker.Stop()
-
-		derpTickerChan = derpTicker.C
+		go h.derpMapUpdates(ctx)
 	}
 
 	var extraRecordsUpdate <-chan []tailcfg.DNSRecord
@@ -362,31 +411,6 @@ func (h *Headscale) scheduledTasks(ctx context.Context) {
 					h.Change(nodeChange)
 				}
 			}
-
-		case <-derpTickerChan:
-			log.Info().Msg("fetching DERPMap updates")
-
-			derpMap, err := backoff.Retry(ctx, func() (*tailcfg.DERPMap, error) { //nolint:contextcheck
-				derpMap, err := derp.GetDERPMap(h.cfg.DERP)
-				if err != nil {
-					return nil, err
-				}
-
-				if h.cfg.DERP.ServerEnabled && h.cfg.DERP.AutomaticallyAddEmbeddedDerpRegion {
-					region, _ := h.DERPServer.GenerateRegion()
-					derpMap.Regions[region.RegionID] = &region
-				}
-
-				return derpMap, nil
-			}, backoff.WithBackOff(backoff.NewExponentialBackOff()))
-			if err != nil {
-				log.Error().Err(err).Msg("failed to build new DERPMap, retrying later")
-				continue
-			}
-
-			h.state.SetDERPMap(derpMap)
-
-			h.Change(change.DERPMap())
 
 		case records, ok := <-extraRecordsUpdate:
 			if !ok {

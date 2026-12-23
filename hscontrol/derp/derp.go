@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"hash/crc64"
 	"io"
 	"math/rand"
@@ -20,6 +22,10 @@ import (
 	"gopkg.in/yaml.v3"
 	"tailscale.com/tailcfg"
 )
+
+// ErrDERPMapHTTPStatus is returned when a DERPMap URL answers with a status
+// other than 200 OK.
+var ErrDERPMapHTTPStatus = errors.New("unexpected HTTP status fetching DERPMap")
 
 func loadDERPMapFromPath(path string) (*tailcfg.DERPMap, error) {
 	derpFile, err := os.Open(path)
@@ -59,6 +65,13 @@ func loadDERPMapFromURL(addr url.URL) (*tailcfg.DERPMap, error) {
 	}
 
 	defer resp.Body.Close()
+
+	// A non-200 answer (e.g. the DERP map backend losing its database) must
+	// not be decoded: an error body unmarshals to a map with no regions,
+	// which would silently replace a working DERPMap with an empty one.
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: %s returned %s", ErrDERPMapHTTPStatus, addr.String(), resp.Status)
+	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
